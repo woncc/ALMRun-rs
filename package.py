@@ -1,6 +1,7 @@
 """Build the portable archive from an explicit list of release files."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -13,6 +14,11 @@ if target not in ("x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu"):
 meta = json.loads(subprocess.check_output([
     "cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", target
 ]))
+versions = {p["version"] for p in meta["packages"] if p["id"] in meta["workspace_members"]}
+if len(versions) != 1:
+    raise ValueError("Workspace version mismatch")
+if os.environ.get("GITHUB_REF_TYPE") == "tag" and os.environ.get("GITHUB_REF_NAME") != "v" + next(iter(versions)):
+    raise ValueError("Release tag does not match Cargo version")
 src = Path(meta["target_directory"]) / target / "release"
 files = {
     "ALMRun.exe": src / "ALMRun.exe",

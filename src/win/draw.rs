@@ -1,9 +1,19 @@
 use super::*;
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED};
 thread_local! {
+static DPI:std::cell::Cell<i32>=const{std::cell::Cell::new(96)};
 static SKIN:RefCell<Ini>=RefCell::new(Ini::default());
 static PATHS:RefCell<Vec<String>>=RefCell::new(vec![]);
 static ICONS:RefCell<std::collections::HashMap<String,isize>>=RefCell::new(Default::default());
+}
+pub fn px(n: i32) -> i32 {
+    (n * DPI.get() + 48) / 96
+}
+pub fn scale(n: i32) -> bool {
+    DPI.replace(n) != n
+}
+pub fn row() -> i32 {
+    px(number("listrowheight", 34).clamp(22, 90))
 }
 pub fn skin(c: Ini) {
     SKIN.replace(c);
@@ -13,6 +23,26 @@ pub fn paths(a: &[Item]) {
 }
 pub unsafe fn release() {
     DECOR.replace(Decor::default());
+    clear_icons()
+}
+pub unsafe fn invalidate_icons(paths: &[std::path::PathBuf]) {
+    ICONS.with_borrow_mut(|icons| {
+        icons.retain(|key, h| {
+            if paths
+                .iter()
+                .any(|p| Path::new(prefix(key).0).starts_with(p))
+            {
+                if *h != 0 {
+                    DestroyIcon(*h);
+                }
+                false
+            } else {
+                true
+            }
+        })
+    })
+}
+pub unsafe fn clear_icons() {
     ICONS.with_borrow_mut(|icons| {
         for (_, h) in icons.drain() {
             if h != 0 {
@@ -33,7 +63,7 @@ pub fn color(k: &str, d: u32) -> u32 {
 }
 pub unsafe fn measure(b: isize) -> isize {
     let m = &mut *(b as *mut MEASUREITEMSTRUCT);
-    m.itemHeight = number("listrowheight", 34).clamp(22, 90) as u32;
+    m.itemHeight = row() as u32;
     1
 }
 pub unsafe fn draw(b: isize) -> isize {
@@ -55,6 +85,15 @@ pub unsafe fn draw(b: isize) -> isize {
     let pattern = DECOR.with_borrow(|x| x.list);
     FillRect(d.hDC, &r, if !on && pattern != 0 { pattern } else { brush });
     DeleteObject(brush);
+    if on {
+        let accent = CreateSolidBrush(if bg < 0x888888 { 0xffbf75 } else { 0xc46317 });
+        let mut stripe = r;
+        stripe.right = stripe.left + px(4);
+        stripe.top += px(4);
+        stripe.bottom -= px(4);
+        FillRect(d.hDC, &stripe, accent);
+        DeleteObject(accent);
+    }
     SetBkMode(d.hDC, TRANSPARENT as i32);
     SetTextColor(
         d.hDC,
@@ -81,7 +120,7 @@ pub unsafe fn draw(b: isize) -> isize {
     } else {
         String::new()
     });
-    r.left += 10;
+    r.left += px(10);
     DrawTextW(
         d.hDC,
         num.as_ptr(),
@@ -91,12 +130,15 @@ pub unsafe fn draw(b: isize) -> isize {
     );
     let path = PATHS.with_borrow(|v| v.get(i).cloned().unwrap_or_default());
     let icon = ICONS.with_borrow_mut(|icons| {
-        if icons.len() > 512 {
-            for (_, h) in icons.drain() {
-                if h != 0 {
-                    DestroyIcon(h);
-                }
-            }
+        if let Some(icon) = icons.get(&path) {
+            return *icon;
+        }
+        if icons.len() >= 256
+            && let Some(key) = icons.keys().next().cloned()
+            && let Some(icon) = icons.remove(&key)
+            && icon != 0
+        {
+            DestroyIcon(icon);
         }
         *icons.entry(path.clone()).or_insert_with(|| {
             let mut info: SHFILEINFOW = zeroed();
@@ -129,16 +171,16 @@ pub unsafe fn draw(b: isize) -> isize {
     };
     DrawIconEx(
         d.hDC,
-        r.left + 25,
-        (r.top + r.bottom - 18) / 2,
+        r.left + px(25),
+        (r.top + r.bottom - px(18)) / 2,
         h,
-        18,
-        18,
+        px(18),
+        px(18),
         0,
         0,
         DI_NORMAL,
     );
-    r.left += 55;
+    r.left += px(55);
     r.right -= 12;
     DrawTextW(
         d.hDC,
@@ -305,7 +347,7 @@ unsafe fn brush(s: &Ini, id: &str, width: i32, height: i32) -> isize {
 pub unsafe fn setup(edit: HWND, width: i32, height: i32) {
     SKIN.with_borrow(|s| {
         let mut d = Decor::default();
-        d.input = brush(s, "skintilepicture", width - 90, 34);
+        d.input = brush(s, "skintilepicture", width - px(90), px(34));
         d.list = brush(s, "listtilepicture", width, height);
         if let Some(p) = asset(s.at("skinvalues", "icondefault")) {
             d.icon = LoadImageW(
@@ -319,7 +361,7 @@ pub unsafe fn setup(edit: HWND, width: i32, height: i32) {
         }
         let name = s.at("skinvalues", "fontname");
         d.font = CreateFontW(
-            -number("fontsize", 22).clamp(12, 30),
+            -px(number("fontsize", 22).clamp(12, 30)),
             0,
             0,
             0,

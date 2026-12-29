@@ -86,53 +86,99 @@ pub unsafe fn apply(old: &Ini, c: &Ini) -> Result<()> {
             link(&path, Some(&exe))?;
         }
     }
-    if old.on("AutoRun") != c.on("AutoRun") {
-        let sub = w("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-        let name = w("ALMRun");
-        let mut h = 0;
-        anyhow::ensure!(
-            RegCreateKeyExW(
-                HKEY_CURRENT_USER,
-                sub.as_ptr(),
-                0,
-                null(),
-                0,
-                KEY_QUERY_VALUE | KEY_SET_VALUE,
-                null(),
-                &mut h,
-                null_mut()
-            ) == 0,
-            "无法打开启动项"
-        );
-        let cmd = w(&format!("\"{exe}\" -min"));
-        let mut data = vec![0u16; 32768];
-        let mut size = 65536;
-        let read = RegQueryValueExW(
+    let fast = |cfg: &Ini| cfg.on("AutoRun") && cfg.on("FastLogin");
+    if old.on("AutoRun") != c.on("AutoRun") || fast(old) != fast(c) {
+        if fast(c) {
+            login(&exe, "create")?;
+            if let Err(e) = run_key(&exe, false) {
+                login(&exe, "remove")?;
+                return Err(e);
+            }
+        } else {
+            run_key(&exe, c.on("AutoRun"))?;
+            if fast(old)
+                && let Err(e) = login(&exe, "remove")
+            {
+                if c.on("AutoRun") {
+                    run_key(&exe, false)?;
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+fn login(exe: &str, action: &str) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    let mut buf = [0u16; 32768];
+    let n = unsafe {
+        windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(buf.as_mut_ptr(), 32768)
+    };
+    anyhow::ensure!(n > 0 && n < 32768, "系统目录不可用");
+    let bin = Path::new(&str16(&buf)).join(r"WindowsPowerShell\v1.0\powershell.exe");
+    let status = std::process::Command::new(bin)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            include_str!("login.ps1"),
+        ])
+        .env("ALMRUN_LOGIN_EXE", exe)
+        .env("ALMRUN_LOGIN_ACTION", action)
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()?;
+    anyhow::ensure!(
+        status.success(),
+        "无法更改本用户登录任务，请检查同名任务或策略。可取消快速登录启动后重试。"
+    );
+    Ok(())
+}
+unsafe fn run_key(exe: &str, enable: bool) -> Result<()> {
+    let sub = w("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let name = w("ALMRun");
+    let mut h = 0;
+    anyhow::ensure!(
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            sub.as_ptr(),
+            0,
+            null(),
+            0,
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            null(),
+            &mut h,
+            null_mut()
+        ) == 0,
+        "无法打开启动项"
+    );
+    let cmd = w(&format!("\"{exe}\" -min"));
+    let mut data = vec![0u16; 32768];
+    let mut size = 65536;
+    let read = RegQueryValueExW(
+        h,
+        name.as_ptr(),
+        null(),
+        null_mut(),
+        data.as_mut_ptr().cast(),
+        &mut size,
+    );
+    let status = if read != ERROR_FILE_NOT_FOUND && (read != 0 || str16(&data) != str16(&cmd)) {
+        ERROR_ALREADY_EXISTS
+    } else if enable {
+        RegSetValueExW(
             h,
             name.as_ptr(),
-            null(),
-            null_mut(),
-            data.as_mut_ptr().cast(),
-            &mut size,
-        );
-        let status = if read != ERROR_FILE_NOT_FOUND && (read != 0 || str16(&data) != str16(&cmd)) {
-            ERROR_ALREADY_EXISTS
-        } else if c.on("AutoRun") {
-            RegSetValueExW(
-                h,
-                name.as_ptr(),
-                0,
-                REG_SZ,
-                cmd.as_ptr().cast(),
-                (cmd.len() * 2) as u32,
-            )
-        } else if read == 0 {
-            RegDeleteValueW(h, name.as_ptr())
-        } else {
-            0
-        };
-        RegCloseKey(h);
-        anyhow::ensure!(status == 0, "启动项未修改，错误 {status}");
-    }
+            0,
+            REG_SZ,
+            cmd.as_ptr().cast(),
+            (cmd.len() * 2) as u32,
+        )
+    } else if read == 0 {
+        RegDeleteValueW(h, name.as_ptr())
+    } else {
+        0
+    };
+    RegCloseKey(h);
+    anyhow::ensure!(status == 0, "启动项未修改，错误 {status}");
     Ok(())
 }

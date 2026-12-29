@@ -15,6 +15,7 @@ use windows_sys::Win32::{
     UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 mod abi;
+mod display;
 mod draw;
 mod integration;
 mod options;
@@ -22,6 +23,8 @@ mod os;
 mod pages;
 mod plugins;
 mod script;
+mod update;
+mod watch;
 pub use os::*;
 const CLASS: &str = "ALMRun_MainFrame";
 const CFG: &str = "config/ALMRun.ini";
@@ -42,6 +45,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, a: usize, b: isize) -> isize {
     let mut data = vec![];
     let mut id = a;
     match m {
+        WM_DPICHANGED if b != 0 => {
+            let r = &*(b as *const RECT);
+            for n in [r.left, r.top, r.right, r.bottom] {
+                data.extend(n.to_le_bytes())
+            }
+        }
+        WM_DISPLAYCHANGE | WM_SIZE => {}
         WM_MEASUREITEM if a == 11 => return draw::measure(b),
         WM_DRAWITEM if a == 11 => return draw::draw(b),
         WM_DESTROY => {
@@ -94,6 +104,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, a: usize, b: isize) -> isize {
     1
 }
 struct App {
+    input: Option<display::Input>,
+    dim: (i32, i32),
+    layout: Vec<(i32, i32, i32, i32)>,
+    watch: watch::Watch,
+    manual: bool,
+    update: Option<std::sync::mpsc::Receiver<Option<[u32; 3]>>>,
+
     h: HWND,
     icon: HICON,
     font: HFONT,
@@ -107,6 +124,7 @@ struct App {
     query: String,
     request: u32,
     ev: String,
+    delta: Option<Vec<std::path::PathBuf>>,
     scan: Option<std::thread::JoinHandle<Vec<Item>>>,
     rescan: bool,
     lua_test: Option<std::sync::mpsc::Receiver<String>>,
@@ -128,7 +146,10 @@ struct App {
 pub unsafe fn start() -> Result<()> {
     env_init()?;
     windows_sys::Win32::System::Com::CoInitializeEx(null(), 2);
-    SetProcessDPIAware();
+    use windows_sys::Win32::UI::HiDpi::*;
+    if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+        SetProcessDPIAware();
+    }
     let args: Vec<_> = std::env::args().skip(1).collect();
     let mutex = CreateMutexW(null(), 1, w("ALMRun.Rust.SingleInstance").as_ptr());
     if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -163,8 +184,12 @@ pub unsafe fn start() -> Result<()> {
         String::new()
     };
     let c = Ini::config(&ini);
-    if !Path::new(CFG).exists() {
-        fs::write(CFG, c.dump())?
+    let migrate = Ini::parse(&ini).get("ConfigVersion").is_empty();
+    if migrate && (Path::new(CFG).exists() || Path::new("config/almrun.db").exists()) {
+        backup(Path::new("config"), true)?;
+    }
+    if migrate || !Path::new(CFG).exists() {
+        persist(&c)?
     }
     let db = Db::open(Path::new("config/almrun.db"))?;
     let gdip = draw::init();
@@ -200,6 +225,12 @@ pub unsafe fn start() -> Result<()> {
         .iter()
         .any(|s| matches!(s.as_str(), "-safe-mode" | "/safe-mode"));
     let mut app = App {
+        input: None,
+        dim: (700, 462),
+        layout: vec![],
+        watch: Default::default(),
+        update: None,
+        manual: false,
         h,
         icon,
         c,
@@ -213,6 +244,7 @@ pub unsafe fn start() -> Result<()> {
         query: String::new(),
         request: 100,
         ev: String::new(),
+        delta: None,
         scan: None,
         rescan: false,
         lua_test: None,
@@ -254,6 +286,8 @@ pub unsafe fn start() -> Result<()> {
         app.show(true)
     }
     app.args(args)?;
+    SetTimer(h, 6, 15000, None);
+    SetTimer(h, 7, 60000, None);
     let taskbar = RegisterWindowMessageW(w("TaskbarCreated").as_ptr());
     let mut msg: MSG = zeroed();
     while !app.quit && GetMessageW(&mut msg, 0, 0, 0) > 0 {
@@ -283,12 +317,15 @@ pub unsafe fn start() -> Result<()> {
             }
         }
     }
+    app.watch = Default::default();
     app.lua.hook("onExit");
     app.icon(false);
     app.unregister();
     app.clear();
     app.plugins.clear();
-    if let Some(t) = app.scan.take() {
+    if let Some(t) = app.scan.take()
+        && t.is_finished()
+    {
         let _ = t.join();
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -382,20 +419,27 @@ impl App {
         if !self.safe && self.plugins.is_empty() {
             self.plugins = plugins::load(self.h);
             self.plugin_stamp = plugins::stamp();
-            SetTimer(self.h, 3, 2500, None);
+            SetTimer(self.h, 3, 60000, None);
+        }
+        self.watch = watch::Watch::start(self.h, &self.items, !self.safe);
+        if self.items.iter().any(|a| a.dir) {
+            // Make explicit and scripted commands available while the first tree scan runs.
+            if self.all.is_empty() {
+                let commands: Vec<_> = self.items.iter().filter(|x| !x.dir).cloned().collect();
+                self.commit(index(&commands, &self.c))?;
+            } else {
+                self.register();
+            }
+            SetTimer(
+                self.h,
+                2,
+                self.c.num("ScanInterval").clamp(5, 86400) as u32 * 1000,
+                None,
+            );
+        } else {
+            KillTimer(self.h, 2);
         }
         self.reindex()?;
-        let sec = self.c.num("ScanInterval").clamp(5, 86400);
-        let watch = self
-            .items
-            .iter()
-            .any(|x| x.dir && x.path.split('|').any(|p| p.trim().starts_with('*')));
-        SetTimer(
-            self.h,
-            2,
-            if watch { 2500 } else { sec as u32 * 1000 },
-            None,
-        );
         Ok(())
     }
     unsafe fn reindex(&mut self) -> Result<()> {
@@ -405,7 +449,11 @@ impl App {
         }
         if self.items.iter().any(|a| a.dir) {
             let (items, c, h) = (self.items.clone(), self.c.clone(), self.h);
+            let ready = self.watch.ready.take();
             self.scan = Some(std::thread::spawn(move || {
+                if let Some(ready) = ready {
+                    let _ = ready.recv();
+                }
                 let out = index(&items, &c);
                 PostMessageW(h, WM_APP + 19, 0, 0);
                 out
@@ -422,7 +470,7 @@ impl App {
             .iter()
             .map(|a| {
                 (
-                    &a.name,
+                    (&a.name, &a.alias, a.pinned, a.indexed),
                     &a.path,
                     &a.args,
                     &a.key,
@@ -437,7 +485,7 @@ impl App {
             })
             .eq(self.all.iter().map(|a| {
                 (
-                    &a.name,
+                    (&a.name, &a.alias, a.pinned, a.indexed),
                     &a.path,
                     &a.args,
                     &a.key,
@@ -464,25 +512,37 @@ impl App {
             .map(|x| (gesture(&x.gesture), x.name.clone()))
             .collect();
         self.register();
-        if self.page == 0 && self.ctrl(10) != 0 {
+        if self.page == 0 && self.ctrl(10) != 0 && IsWindowVisible(self.h) != 0 {
             self.filter(false)?
         }
         Ok(())
     }
     unsafe fn show(&mut self, show: bool) {
         if show {
+            self.fit(true, None);
             if self.page == 0 {
                 self.lock = None;
-                set(self.ctrl(10), "")
+                if GetWindowTextLengthW(self.ctrl(10)) != 0 {
+                    set(self.ctrl(10), "");
+                }
             }
             ShowWindow(self.h, SW_RESTORE);
             SetForegroundWindow(self.h);
             SetFocus(self.ctrl(if self.page == 0 { 10 } else { 20 }));
+            if self.page == 0 {
+                self.english(true);
+                if let Err(e) = self.filter(false) {
+                    error(&e.to_string());
+                }
+            }
             if self.c.on("PlayPopupNotify") {
                 windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(0);
             }
             self.lua.hook("toggleMerry")
         } else {
+            KillTimer(self.h, 1);
+            self.request = self.request.wrapping_add(1);
+            self.english(false);
             ShowWindow(self.h, SW_HIDE);
             self.lua.hook("onClose")
         }
@@ -660,6 +720,7 @@ impl App {
         self.db.record(&a, &q, &param, &self.c)?;
         for x in &mut self.all {
             if x.stat() == a.stat() {
+                x.last_run = timestamp() as i64;
                 x.count += 1
             }
         }
@@ -769,16 +830,28 @@ impl App {
                 );
                 self.args(s.lines().map(String::from).collect())?
             }
-            WM_COPYDATA if a == self.request as usize && self.page == 0 && self.lock.is_none() => {
+            WM_COPYDATA
+                if a == self.request as usize
+                    && self.page == 0
+                    && self.lock.is_none()
+                    && self.query == title(self.ctrl(10)) =>
+            {
                 if let Some(r) = results(&d) {
-                    self.hits.extend(r);
-                    self.render()
+                    let start = self.hits.len();
+                    append_unique(&mut self.hits, r);
+                    if self.hits.len() > start {
+                        self.render_from(start)
+                    }
                 }
             }
             WM_TIMER => match a {
                 1 => {
                     KillTimer(self.h, 1);
-                    everything(self.h, self.request, &self.ev, &self.c)
+                    let (h, request, q, c) =
+                        (self.h, self.request, self.ev.clone(), self.c.clone());
+                    self.workers.retain(|t| !t.is_finished());
+                    self.workers
+                        .push(std::thread::spawn(move || everything(h, request, &q, &c)));
                 }
                 2 if self.scan.is_none() => self.reindex()?,
                 3 if self.page != 4 && !self.safe => {
@@ -802,9 +875,91 @@ impl App {
                         );
                     }
                 }
+                5 if self.scan.is_none() => {
+                    KillTimer(self.h, 5);
+                    let batch = self.watch.take();
+                    if batch.plugins && !self.safe {
+                        PostMessageW(self.h, WM_TIMER, 3, 0);
+                    }
+                    if batch.overflow {
+                        self.reindex()?
+                    } else if !batch.paths.is_empty() {
+                        let paths: Vec<_> = batch.paths.into_iter().collect();
+                        self.delta = Some(paths.clone());
+                        let (items, h) = (self.items.clone(), self.h);
+                        self.scan = Some(std::thread::spawn(move || {
+                            let more = changed_files(&items, &paths);
+                            PostMessageW(h, WM_APP + 19, 0, 0);
+                            more
+                        }));
+                    }
+                }
+                6 => {
+                    SetTimer(self.h, 6, 86400000, None);
+                    if !self.safe && self.c.on("CheckUpdates") {
+                        let stamp = read("config/last-check")
+                            .ok()
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(0);
+                        if timestamp().saturating_sub(stamp) >= 86400 {
+                            let _ = fs::write("config/last-check", timestamp().to_string());
+                            self.check_update(false);
+                        }
+                    }
+                }
+                7 => {
+                    SetTimer(self.h, 7, 86400000, None);
+                    if self.c.on("AutoBackup") {
+                        self.workers.retain(|t| !t.is_finished());
+                        self.workers.push(std::thread::spawn(|| {
+                            if let Err(e) = backup(Path::new("config"), false) {
+                                debug(&e.to_string())
+                            }
+                        }));
+                    }
+                }
+                8 => {
+                    KillTimer(self.h, 8);
+                    self.reindex()?
+                }
                 _ => self.lua.tick(a),
             },
-            WM_SETTINGCHANGE if self.page == 0 => self.style(),
+            WM_SETTINGCHANGE => {
+                self.style();
+                self.fit(false, None);
+            }
+            WM_SIZE if a == SIZE_MINIMIZED as usize => self.english(false),
+            WM_SIZE
+                if a == SIZE_RESTORED as usize
+                    && self.page == 0
+                    && IsWindowVisible(self.h) != 0 =>
+            {
+                self.english(true)
+            }
+            WM_DISPLAYCHANGE => self.fit(false, None),
+            WM_DPICHANGED if d.len() == 16 => {
+                let n = |i: usize| i32::from_le_bytes(d[i..i + 4].try_into().unwrap());
+                self.fit(
+                    false,
+                    Some(RECT {
+                        left: n(0),
+                        top: n(4),
+                        right: n(8),
+                        bottom: n(12),
+                    }),
+                )
+            }
+            _ if m == WM_APP + 21 => {
+                SetTimer(self.h, 5, 160, None);
+            }
+            _ if m == WM_APP + 22 => {
+                if a == 0 {
+                    SetTimer(self.h, 8, 250, None);
+                } else {
+                    PostMessageW(self.h, WM_TIMER, 3, 0);
+                }
+            }
+            _ if m == WM_APP + 23 => self.updated()?,
             _ if m == WM_APP + 1 => self.show(true),
             _ if m == WM_APP + 2 => self.quit = true,
             _ if m == WM_APP + 15 => {
@@ -841,9 +996,17 @@ impl App {
             _ if m == WM_APP + 19 => {
                 if let Some(t) = self.scan.take() {
                     let list = t.join().map_err(|_| anyhow::anyhow!("目录扫描中断"))?;
+                    let delta = self.delta.take();
                     if self.rescan {
                         self.rescan = false;
                         self.reindex()?
+                    } else if let Some(paths) = delta {
+                        self.db.patch(&mut self.all, &paths, list)?;
+                        draw::invalidate_icons(&paths);
+                        self.register();
+                        if IsWindowVisible(self.h) != 0 {
+                            self.filter(false)?;
+                        }
                     } else {
                         self.commit(list)?
                     }

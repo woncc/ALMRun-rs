@@ -7,6 +7,8 @@ impl App {
         if self.lua_test.take().is_some() {
             KillTimer(self.h, 4);
         }
+        self.english(false);
+        self.layout.clear();
         for h in self.controls.drain(..) {
             DestroyWindow(h);
         }
@@ -32,7 +34,7 @@ impl App {
         };
         skin.set("skinvalues", "indexfrom0to9", self.c.get("IndexFrom0to9"));
         draw::skin(skin.clone());
-        let mut light = 1u32;
+        let mut light = u32::from(!self.c.on("DarkMode"));
         let mut len = 4;
         use windows_sys::Win32::System::Registry::*;
         if self.c.on("FollowSystemTheme") {
@@ -46,6 +48,7 @@ impl App {
                 &mut len,
             );
         }
+        self.appearance(light == 0);
         let color = |k, def| {
             u32::from_str_radix(skin.at("skinvalues", k).trim_start_matches('#'), 16)
                 .map(|x| x.swap_bytes() >> 8)
@@ -71,7 +74,7 @@ impl App {
                 .unwrap_or(18)
                 .clamp(12, 24);
             self.font = CreateFontW(
-                -size,
+                -draw::px(size),
                 0,
                 0,
                 0,
@@ -100,15 +103,8 @@ impl App {
         self.lock = None;
         self.style();
         set(self.h, t);
-        SetWindowPos(
-            self.h,
-            0,
-            0,
-            0,
-            700,
-            height,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
+        self.dim = (700, height);
+        self.fit(false, None);
     }
     pub(super) unsafe fn add(
         &mut self,
@@ -126,16 +122,17 @@ impl App {
             w(class).as_ptr(),
             w(s).as_ptr(),
             WS_VISIBLE | WS_CHILD | style,
-            x,
-            y,
-            width,
-            height,
+            draw::px(x),
+            draw::px(y),
+            draw::px(width),
+            draw::px(height),
             self.h,
             id,
             GetModuleHandleW(null()),
             null(),
         );
         SendMessageW(h, WM_SETFONT, self.font as usize, 1);
+        self.layout.push((x, y, width, height));
         self.controls.push(h);
         h
     }
@@ -163,15 +160,8 @@ impl App {
         let height = (draw::number("listitems", 8).clamp(1, 50)
             * draw::number("listrowheight", 34).clamp(22, 90))
         .min((GetSystemMetrics(1) - 215).max(50));
-        SetWindowPos(
-            self.h,
-            0,
-            0,
-            0,
-            width,
-            height + 192,
-            SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
-        );
+        self.dim = (width, height + 192);
+        self.fit(false, None);
         self.add(
             10,
             "EDIT",
@@ -182,8 +172,15 @@ impl App {
             34,
             WS_BORDER | ES_AUTOHSCROLL as u32 | WS_TABSTOP,
         );
+        SendMessageW(
+            self.ctrl(10),
+            0x1501,
+            1,
+            w("搜索命令、别名或文件    e: 搜索 Everything").as_ptr() as isize,
+        );
+        SendMessageW(self.ctrl(10), 0x00d3, 1, draw::px(8) as isize);
         self.button(13, "运行", width - 115, 12, 82);
-        draw::setup(self.ctrl(10), width - 45, height);
+        draw::setup(self.ctrl(10), draw::px(width - 45), draw::px(height));
         self.add(
             11,
             "LISTBOX",
@@ -192,8 +189,7 @@ impl App {
             56,
             width - 45,
             height,
-            WS_BORDER
-                | WS_VSCROLL
+            WS_VSCROLL
                 | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS) as u32,
         );
         self.label(12, "", 12, height + 65, width - 45);
@@ -209,21 +205,48 @@ impl App {
                 (36, "退出"),
             ],
         );
-        if let Err(e) = self.filter(false) {
+        if IsWindowVisible(self.h) != 0
+            && let Err(e) = self.filter(false)
+        {
             error(&e.to_string())
         }
         SetFocus(self.ctrl(10));
+        if IsWindowVisible(self.h) != 0 {
+            self.english(true)
+        }
     }
     pub(super) unsafe fn render(&self) {
+        self.render_from(0)
+    }
+    pub(super) unsafe fn render_from(&self, start: usize) {
         let list = self.ctrl(11);
+        let selected = SendMessageW(list, LB_GETCURSEL, 0, 0);
+        let top = SendMessageW(list, LB_GETTOPINDEX, 0, 0);
         SendMessageW(list, WM_SETREDRAW, 0, 0);
-        SendMessageW(list, LB_RESETCONTENT, 0, 0);
+        if start == 0 {
+            SendMessageW(list, LB_RESETCONTENT, 0, 0);
+        }
         draw::paths(&self.hits);
-        for x in &self.hits {
-            let s = format!("{}    {}    {}", x.name, x.key, x.desc);
+        for x in &self.hits[start..] {
+            let s = format!(
+                "{}{}    {}    {}    {}",
+                if x.pinned { "★ " } else { "" },
+                x.name,
+                x.alias,
+                x.key,
+                x.desc
+            );
             SendMessageW(list, LB_ADDSTRING, 0, w(&s).as_ptr() as isize);
         }
-        SendMessageW(list, LB_SETCURSEL, 0, 0);
+        SendMessageW(
+            list,
+            LB_SETCURSEL,
+            if start == 0 { 0 } else { selected as usize },
+            0,
+        );
+        if start != 0 {
+            SendMessageW(list, LB_SETTOPINDEX, top as usize, 0);
+        }
         SendMessageW(list, WM_SETREDRAW, 1, 0);
         InvalidateRect(list, null(), 1);
         self.status()
@@ -336,7 +359,7 @@ impl App {
             } else {
                 "ALMRun · 命令属性"
             },
-            545,
+            if a.dir { 545 } else { 600 },
         );
         let depth = a.depth.to_string();
         let fields = if a.dir {
@@ -356,6 +379,7 @@ impl App {
                 ("热键", &a.key),
                 ("手势", &a.gesture),
                 ("描述", &a.desc),
+                ("别名 | 分隔", &a.alias),
             ]
         };
         for (j, (k, v)) in fields.iter().enumerate() {
@@ -387,14 +411,25 @@ impl App {
                 "Tab 输入参数   {%p+} 必填    手势可输入 ↑→↓ 或 URD"
             },
             12,
-            377,
-            654,
+            if a.dir { 377 } else { 420 },
+            if a.dir { 654 } else { 530 },
         );
         if a.dir {
             self.buttons(430, &[(40, "确定"), (41, "取消"), (50, "浏览")]);
         } else {
+            let pin = self.add(
+                28,
+                "BUTTON",
+                "置顶",
+                555,
+                418,
+                105,
+                30,
+                BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+            );
+            SendMessageW(pin, BM_SETCHECK, a.pinned as usize, 0);
             self.buttons(
-                430,
+                470,
                 &[
                     (40, "确定"),
                     (41, "取消"),
@@ -415,6 +450,8 @@ impl App {
         a.key = title(self.ctrl(24));
         a.gesture = title(self.ctrl(25));
         a.desc = title(self.ctrl(26));
+        a.alias = title(self.ctrl(27));
+        a.pinned = SendMessageW(self.ctrl(28), BM_GETCHECK, 0, 0) != 0;
         self.draft[self.editing] = a.clone();
         self.begin(5, "ALMRun · Lua", 570);
         self.label(0, "LuaJIT 脚本    可使用 args 和 cmdID", 12, 12, 650);
@@ -483,8 +520,15 @@ impl App {
                     let path = c.get("SkinFile");
                     draw::install(path)?;
                 }
+                anyhow::ensure!(
+                    (60..=100).contains(&c.num("Opacity")),
+                    "不透明度范围 60 到 100"
+                );
                 integration::apply(&self.c, &c)?;
-                persist(&c)?;
+                if let Err(e) = persist(&c) {
+                    integration::apply(&c, &self.c)?;
+                    return Err(e);
+                }
                 self.plugins.clear();
             }
             2 => self.db.save(&self.draft)?,
@@ -508,6 +552,8 @@ impl App {
                     a.key = val(4);
                     a.gesture = gesture(&val(5));
                     a.desc = val(6);
+                    a.alias = val(7);
+                    a.pinned = SendMessageW(self.ctrl(28), BM_GETCHECK, 0, 0) != 0;
                     anyhow::ensure!(a.key.is_empty() || key(&a.key).is_some(), "热键格式错误")
                 }
                 for (i, x) in self.draft.iter().enumerate() {
@@ -598,6 +644,9 @@ impl App {
             (33, "参数配置"),
             (34, "插件"),
             (35, "刷新"),
+            (62, "打开版本下载页"),
+            (60, "检查更新"),
+            (61, "立即备份"),
             (52, "关于"),
             (36, "退出"),
         ] {
@@ -626,6 +675,21 @@ impl App {
             return Ok(());
         }
         match id {
+            62 => shell(update::LATEST, "", "", SW_SHOW, false)?,
+            60 => self.check_update(true),
+            61 => {
+                backup(Path::new("config"), true)?;
+                shell(
+                    "explorer.exe",
+                    &format!(
+                        r#""{}""#,
+                        std::env::current_dir()?.join("config/backups").display()
+                    ),
+                    "",
+                    SW_SHOW,
+                    false,
+                )?;
+            }
             10 if code == EN_CHANGE as usize => {
                 if self.lock.is_some() && !title(self.ctrl(10)).contains(">>") {
                     self.lock = None

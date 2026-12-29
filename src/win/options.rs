@@ -21,6 +21,15 @@ const OPTIONS: &[(&str, &str)] = &[
     ("ExpandEnvVars", "展开环境变量"),
     ("UseCustomSkin", "自定义皮肤"),
     ("everything/Search", "Everything 搜索"),
+    ("EnglishOnShow", "唤出切英文"),
+    ("FastLogin", "快速模式（随系统启动）"),
+    ("FollowMonitor", "跟随鼠标所在屏"),
+    ("RoundCorners", "圆角"),
+    ("DarkMode", "暗色（关闭跟随后）"),
+    ("SmartRank", "近期使用加权"),
+    ("FuzzySearch", "文件模糊搜索"),
+    ("CheckUpdates", "自动检查更新"),
+    ("AutoBackup", "自动备份"),
 ];
 impl App {
     pub(super) unsafe fn options(&mut self, advanced: bool, c: Ini) {
@@ -73,7 +82,7 @@ impl App {
             }
             for (i, (k, s)) in OPTIONS.iter().enumerate() {
                 let x = 14 + i as i32 % 3 * 219;
-                let y = 120 + i as i32 / 3 * 39;
+                let y = 120 + i as i32 / 3 * 32;
                 let h = self.add(
                     220 + i as isize,
                     "BUTTON",
@@ -86,16 +95,27 @@ impl App {
                 );
                 SendMessageW(h, BM_SETCHECK, c.on(k) as usize, 0);
             }
-            self.label(0, "匹配方式    0 任意位置    1 前缀    2 Lua", 14, 413, 388);
+            self.label(0, "匹配方式    0 任意位置    1 前缀    2 Lua", 14, 449, 365);
             self.add(
                 250,
                 "EDIT",
                 c.get("CompareMode"),
-                405,
-                409,
+                377,
+                446,
                 72,
                 30,
                 WS_BORDER | WS_TABSTOP,
+            );
+            self.label(0, "不透明度 %", 460, 449, 115);
+            self.add(
+                251,
+                "EDIT",
+                c.get("Opacity"),
+                578,
+                446,
+                80,
+                30,
+                WS_BORDER | WS_TABSTOP | ES_NUMBER as u32,
             );
         }
         self.buttons(
@@ -122,6 +142,7 @@ impl App {
                 let on = SendMessageW(self.ctrl(220 + i as i32), BM_GETCHECK, 0, 0) != 0;
                 c.set(sec, k, if on { "1" } else { "0" })
             }
+            c.set("Config", "Opacity", &title(self.ctrl(251)));
             c.set("Config", "CompareMode", &title(self.ctrl(250)))
         }
         c

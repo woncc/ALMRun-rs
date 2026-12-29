@@ -12,6 +12,16 @@ ConfigHotKey=Alt+C
 CmdMgrHotKey=Alt+S
 ExitHotKey=Alt+X
 AutoRun=0
+FastLogin=0
+EnglishOnShow=1
+DarkMode=0
+RoundCorners=1
+Opacity=100
+FollowMonitor=1
+FuzzySearch=1
+SmartRank=1
+CheckUpdates=1
+AutoBackup=1
 HideOnStart=1
 HideOnDeactivate=1
 FollowSystemTheme=1
@@ -40,7 +50,7 @@ ScanInterval=3600
 [everything]
 Search=1
 MinLen=4
-DebounceMs=500
+DebounceMs=120
 LocalLimit=4
 Prefix=e:
 DefaultFilter=ext:exe;lnk;bat;cmd
@@ -77,10 +87,18 @@ impl Ini {
     }
     pub fn config(s: &str) -> Self {
         let mut i = Self::parse(DEFAULT);
-        for (sec, pairs) in Self::parse(s).0 {
+        let saved = Self::parse(s);
+        let legacy = saved.get("ConfigVersion").is_empty();
+        for (sec, pairs) in saved.0 {
             for (k, v) in pairs {
                 i.set(&sec, &k, &v)
             }
+        }
+        if legacy && i.num("everything/DebounceMs") == 500 {
+            i.set("everything", "DebounceMs", "120");
+        }
+        if i.get("ConfigVersion").is_empty() {
+            i.set("Config", "ConfigVersion", "2");
         }
         if i.on("RememberFavouratMatch") && !s.to_lowercase().contains("rememberfavourite=") {
             i.set("Config", "RememberFavourite", "1")
@@ -149,6 +167,10 @@ pub struct Item {
     pub lua: i32,
     pub plugin: String,
     pub callback: String,
+    pub alias: String,
+    pub pinned: bool,
+    pub indexed: bool,
+    pub last_run: i64,
     pub count: i64,
     pub from_everything: bool,
 }
@@ -306,6 +328,8 @@ pub fn import(s: &str) -> Vec<Item> {
             get("key")
         }
         .into();
+        a.alias = get("alias").into();
+        a.pinned = get("pinned") == "1";
         a.desc = get("desc").into();
         a.work = get("workDir").into();
         a.gesture = get("gesture").into();
@@ -351,11 +375,13 @@ pub fn export(items: &[Item]) -> String {
             ("key", &a.key),
             ("gesture", &a.gesture),
             ("desc", &a.desc),
+            ("alias", &a.alias),
             ("include", &a.inc),
             ("exclude", &a.exc),
         ] {
             ini.set(&s, k, v)
         }
+        ini.set(&s, "pinned", if a.pinned { "1" } else { "0" });
         if a.dir {
             ini.set(&s, "sub", &a.depth.to_string())
         } else {
@@ -425,7 +451,10 @@ pub fn scan(p: &Path, rule: &Item, d: i32, out: &mut Vec<Item>) {
             && (rule.inc.is_empty() || mask(&n, &rule.inc))
             && !mask(&n, &rule.exc)
         {
-            out.push(Item::file(&e.path().to_string_lossy()))
+            out.push(Item {
+                indexed: true,
+                ..Item::file(&e.path().to_string_lossy())
+            })
         }
     }
 }
@@ -452,11 +481,7 @@ pub fn index(items: &[Item], _cfg: &Ini) -> Vec<Item> {
             list.push(b)
         }
     }
-    list.extend(
-        files
-            .into_iter()
-            .filter(|x| seen.insert(x.path.to_lowercase())),
-    );
+    list.extend(files.into_iter().filter(|x| seen.insert(path_key(&x.path))));
     list
 }
 pub struct Db(pub Connection);
@@ -468,7 +493,10 @@ impl Db {
         )?;
         let tx = db.transaction()?;
         for (table, fields) in [
-            ("items", "sortId:INTEGER workdir:TEXT gesture:TEXT"),
+            (
+                "items",
+                "sortId:INTEGER workdir:TEXT gesture:TEXT alias:TEXT pinned:INTEGER",
+            ),
             (
                 "final_items",
                 "iconIdx:INTEGER luaRef:INTEGER workdir:TEXT extPlugin:TEXT extCmdId:TEXT",
@@ -510,7 +538,7 @@ impl Db {
         Ok(Self(db))
     }
     pub fn load(&self) -> Result<Vec<Item>> {
-        let mut st=self.0.prepare("SELECT id,kind,name,path,args,workdir,hotkey,gesture,desc,include,exclude,sub FROM items WHERE kind IN (0,1) ORDER BY sortId,id")?;
+        let mut st=self.0.prepare("SELECT id,kind,name,path,args,workdir,hotkey,gesture,desc,include,exclude,sub,alias,pinned FROM items WHERE kind IN (0,1) ORDER BY sortId,id")?;
         Ok(st
             .query_map([], |r| {
                 let s = |i: usize| r.get::<_, String>(i).unwrap_or_default();
@@ -527,6 +555,8 @@ impl Db {
                     inc: s(9),
                     exc: s(10),
                     depth: r.get(11).unwrap_or(0),
+                    alias: s(12),
+                    pinned: r.get(13).unwrap_or(false),
                     ..Item::default()
                 })
             })?
@@ -543,21 +573,21 @@ impl Db {
                 next += 1;
                 next - 1
             };
-            tx.execute("INSERT INTO items(id,sortId,kind,name,abbr,path,args,workdir,hotkey,gesture,desc,include,exclude,sub) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![id,i,b.dir,b.name,crate::build_tokens(&b.name).join(" "),b.path,b.args,b.work,b.key,b.gesture,b.desc,b.inc,b.exc,b.depth])?;
+            tx.execute("INSERT INTO items(id,sortId,kind,name,abbr,path,args,workdir,hotkey,gesture,desc,include,exclude,sub,alias,pinned) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![id,i,b.dir,b.name,crate::build_tokens(&b.name).join(" "),b.path,b.args,b.work,b.key,b.gesture,b.desc,b.inc,b.exc,b.depth,b.alias,b.pinned])?;
         }
         tx.commit()?;
         Ok(())
     }
     pub fn rebuild(&mut self, list: &mut [Item]) -> Result<()> {
         let tx = self.0.transaction()?;
-        let stats: HashMap<String, i64> = tx
-            .prepare("SELECT key,count FROM cmd_stats")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        let stats: HashMap<String, (i64, i64)> = tx
+            .prepare("SELECT key,count,coalesce(last_run,0) FROM cmd_stats")?
+            .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
             .collect::<rusqlite::Result<_>>()?;
         tx.execute("DELETE FROM final_items", [])?;
         for (i, b) in list.iter_mut().enumerate() {
-            b.count = *stats.get(&b.stat()).unwrap_or(&0);
-            tx.execute("INSERT INTO final_items(id,name,abbr,path,args,workdir,hotkey,desc,kind,srcId,luaRef,extPlugin,extCmdId) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",params![i+1,b.name,crate::build_tokens(&b.name).join(" "),b.path,b.args,b.work,b.key,b.desc,(b.id==0)as i32,b.id,b.lua,b.plugin,b.callback])?;
+            (b.count, b.last_run) = stats.get(&b.stat()).copied().unwrap_or_default();
+            tx.execute("INSERT INTO final_items(id,name,abbr,path,args,workdir,hotkey,desc,kind,srcId,luaRef,extPlugin,extCmdId) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",params![i+1,b.name,keywords(b),b.path,b.args,b.work,b.key,b.desc,(b.id==0)as i32,b.id,b.lua,b.plugin,b.callback])?;
         }
         for index in ["final_items_fts", "final_items_fts_abbr"] {
             tx.execute(
@@ -643,6 +673,33 @@ impl Db {
                     out.push(x.clone())
                 }
             }
+            let fuzzy = mode == 0
+                && c.on("FuzzySearch")
+                && q.chars().count() >= 3
+                && !q.contains([' ', ':', '/', '\\']);
+            let needle = q.to_lowercase();
+            let mut seen = out.iter().map(Item::stat).collect::<HashSet<_>>();
+            for x in all {
+                if !x.alias.is_empty()
+                    && x.alias.split('|').any(|v| {
+                        if mode == 1 {
+                            v.trim().to_lowercase().starts_with(&needle)
+                        } else {
+                            v.to_lowercase().contains(&needle)
+                        }
+                    })
+                    && seen.insert(x.stat())
+                {
+                    out.push(x.clone())
+                }
+            }
+            if fuzzy {
+                for x in all.iter().filter(|x| x.indexed) {
+                    if subsequence(&x.name.to_lowercase(), &needle) && seen.insert(x.stat()) {
+                        out.push(x.clone());
+                    }
+                }
+            }
             out
         };
         if !fav.is_empty() {
@@ -651,13 +708,31 @@ impl Db {
                 v.insert(0, a)
             }
         }
+        let now = timestamp() as i64;
+        let smart = c.on("SmartRank") && c.on("OrderByFrequency");
         v.sort_by_cached_key(|a| {
             (
+                !a.pinned,
+                !a.alias
+                    .split('|')
+                    .any(|v| !q.is_empty() && v.trim().eq_ignore_ascii_case(q)),
                 c.on("OrderByPre")
                     && !q.is_empty()
                     && !crate::matches(&a.name, q, 1)
                     && !crate::matches(&a.path, q, 1),
-                std::cmp::Reverse(if c.on("OrderByFrequency") { a.count } else { 0 }),
+                std::cmp::Reverse(if smart {
+                    a.count
+                        .saturating_add(match now.saturating_sub(a.last_run) {
+                            ..=86400 => 3,
+                            ..=604800 => 1,
+                            _ => 0,
+                        })
+                } else if c.on("OrderByFrequency") {
+                    a.count
+                } else {
+                    0
+                }),
+                std::cmp::Reverse(if smart { a.last_run } else { 0 }),
             )
         });
         Ok(v)
@@ -894,4 +969,275 @@ mod regressions {
         assert_eq!(names, ["a.cmd", "c.exe"]);
         Ok(())
     }
+}
+
+pub fn timestamp() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+fn keywords(a: &Item) -> String {
+    use pinyin::ToPinyin;
+    let mut keys = crate::build_tokens(&a.name);
+    for text in std::iter::once(a.name.as_str()).chain(a.alias.split('|').filter(|s| !s.is_empty()))
+    {
+        let mut full = String::new();
+        for ch in text.chars() {
+            if let Some(p) = ch.to_pinyin() {
+                full.push_str(p.plain())
+            } else if ch.is_alphanumeric() {
+                full.push(ch.to_ascii_lowercase())
+            }
+        }
+        if !full.is_empty() && !keys.contains(&full) {
+            keys.push(full)
+        }
+        if text != a.name {
+            keys.extend(crate::build_tokens(text))
+        }
+    }
+    keys.join(" ")
+}
+fn subsequence(s: &str, q: &str) -> bool {
+    let mut chars = s.chars();
+    q.chars().all(|ch| chars.any(|v| v == ch))
+}
+pub fn path_key(s: &str) -> String {
+    let s = prefix(s)
+        .0
+        .trim_matches('"')
+        .replace('/', "\\")
+        .to_lowercase();
+    s.trim_start_matches(r"\\?\")
+        .trim_end_matches('\\')
+        .to_owned()
+}
+pub fn append_unique(items: &mut Vec<Item>, more: Vec<Item>) {
+    let mut paths: HashSet<_> = items.iter().map(|x| path_key(&x.path)).collect();
+    items.extend(more.into_iter().filter(|x| paths.insert(path_key(&x.path))))
+}
+
+// Re-evaluate only changed paths, including descendants of renamed directories.
+pub fn changed_files(rules: &[Item], changes: &[std::path::PathBuf]) -> Vec<Item> {
+    let mut files = vec![];
+    for rule in rules.iter().filter(|x| x.dir) {
+        for part in rule.path.split('|') {
+            let root = expand(part.trim().trim_start_matches('*').trim());
+            if root.is_empty() {
+                continue;
+            }
+            for path in changes {
+                let Ok(rel) = path.strip_prefix(&root) else {
+                    continue;
+                };
+                let depth = rel.components().count() as i32;
+                if depth == 0
+                    || rel
+                        .components()
+                        .any(|x| x.as_os_str().to_string_lossy().starts_with('.'))
+                {
+                    continue;
+                }
+                let Ok(meta) = fs::symlink_metadata(path) else {
+                    continue;
+                };
+                if meta.is_dir() && (rule.depth < 0 || depth <= rule.depth) {
+                    scan(
+                        path,
+                        rule,
+                        if rule.depth < 0 {
+                            -1
+                        } else {
+                            rule.depth - depth
+                        },
+                        &mut files,
+                    )
+                } else if meta.is_file() && (rule.depth < 0 || depth <= rule.depth + 1) {
+                    let mut a = Item::file(&path.to_string_lossy());
+                    if (rule.inc.is_empty() || mask(&a.name, &rule.inc))
+                        && !mask(&a.name, &rule.exc)
+                    {
+                        a.indexed = true;
+                        files.push(a)
+                    }
+                }
+            }
+        }
+    }
+    files
+}
+impl Db {
+    // Keep rowid = vector index + 1. Only rewrite removed slots and the moved tail.
+    pub fn patch(
+        &mut self,
+        all: &mut Vec<Item>,
+        changes: &[std::path::PathBuf],
+        additions: Vec<Item>,
+    ) -> Result<()> {
+        let mut dirty = std::collections::BTreeSet::new();
+        // Stage only the slots affected by swap_remove. Apply after SQLite commits.
+        let mut next = HashMap::new();
+        let mut len = all.len();
+        let mut seen = HashSet::new();
+        let keys: HashSet<_> = changes
+            .iter()
+            .map(|p| path_key(&p.to_string_lossy()))
+            .collect();
+        for i in (0..len).rev() {
+            if !all[i].indexed {
+                continue;
+            }
+            let key = path_key(&all[i].path);
+            if keys.contains(&key)
+                || key
+                    .match_indices('\\')
+                    .any(|(j, _)| keys.contains(&key[..j]))
+            {
+                dirty.insert(i);
+                len -= 1;
+                dirty.insert(len);
+                if len != i {
+                    let tail = next.remove(&len).unwrap_or_else(|| all[len].clone());
+                    next.insert(i, tail);
+                }
+            } else {
+                seen.insert(key);
+            }
+        }
+        for x in additions {
+            if seen.insert(path_key(&x.path)) {
+                dirty.insert(len);
+                next.insert(len, x);
+                len += 1;
+            }
+        }
+        let tx = self.0.transaction()?;
+        for i in dirty {
+            let id = i + 1;
+            if i < all.len() {
+                tx.execute("INSERT INTO final_items_fts(final_items_fts,rowid,name) SELECT 'delete',id,name FROM final_items WHERE id=?",[id])?;
+                tx.execute("INSERT INTO final_items_fts_abbr(final_items_fts_abbr,rowid,abbr) SELECT 'delete',id,abbr FROM final_items WHERE id=?",[id])?;
+                tx.execute("DELETE FROM final_items WHERE id=?", [id])?;
+            }
+            if let Some(b) = next.get_mut(&i) {
+                (b.count, b.last_run) = tx
+                    .query_row(
+                        "SELECT count,coalesce(last_run,0) FROM cmd_stats WHERE key=?",
+                        [b.stat()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap_or_default();
+                let abbr = keywords(b);
+                tx.execute("INSERT INTO final_items(id,name,abbr,path,args,workdir,hotkey,desc,kind,srcId,luaRef,extPlugin,extCmdId) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",params![id,b.name,abbr,b.path,b.args,b.work,b.key,b.desc,(b.id==0)as i32,b.id,b.lua,b.plugin,b.callback])?;
+                tx.execute(
+                    "INSERT INTO final_items_fts(rowid,name) VALUES(?,?)",
+                    params![id, b.name],
+                )?;
+                tx.execute(
+                    "INSERT INTO final_items_fts_abbr(rowid,abbr) VALUES(?,?)",
+                    params![id, abbr],
+                )?;
+            }
+        }
+        tx.commit()?;
+        all.resize_with(len, Item::default);
+        for (i, item) in next {
+            all[i] = item;
+        }
+        Ok(())
+    }
+}
+
+// VACUUM INTO captures committed WAL changes without copying live journal files.
+pub fn backup(dir: &Path, manual: bool) -> Result<()> {
+    let root = dir.join("backups");
+    fs::create_dir_all(&root)?;
+    let now = timestamp();
+    let mut copies: Vec<_> = fs::read_dir(&root)?
+        .flatten()
+        .filter_map(|entry| {
+            if !entry.file_type().ok()?.is_dir() {
+                return None;
+            }
+            let name = entry.file_name().into_string().ok()?;
+            let stamp = name.strip_prefix("auto-")?.parse::<u64>().ok()?;
+            entry
+                .path()
+                .join(".complete")
+                .is_file()
+                .then_some((stamp, entry.path()))
+        })
+        .collect();
+    copies.sort();
+    if !manual
+        && copies
+            .last()
+            .is_some_and(|(stamp, _)| now.saturating_sub(*stamp) < 86400)
+    {
+        return Ok(());
+    }
+    let uid = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let dest = root.join(if manual {
+        format!("manual-{uid}")
+    } else {
+        format!("auto-{now}")
+    });
+    let tmp = root.join(format!(".pending-{uid}"));
+    fs::create_dir(&tmp)?;
+    for file in fs::read_dir(dir)? {
+        let file = file?;
+        let p = file.path();
+        if file.file_type()?.is_file()
+            && !p
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_lowercase()
+                .starts_with("almrun.db")
+            && !p.ends_with("ALMRun.ini.new")
+        {
+            fs::copy(&p, tmp.join(file.file_name()))?;
+        }
+    }
+    let db = dir.join("almrun.db");
+    if db.exists() {
+        let source = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        source.execute(
+            "VACUUM INTO ?",
+            [tmp.join("almrun.db").to_string_lossy().as_ref()],
+        )?;
+    }
+    fs::write(tmp.join(".complete"), b"ALMRun v2")?;
+    fs::rename(tmp, dest)?;
+    if !manual {
+        for (_, p) in copies.iter().rev().skip(6) {
+            if fs::read(p.join(".complete")).ok().as_deref() == Some(b"ALMRun v2") {
+                for f in fs::read_dir(p)?.flatten() {
+                    if f.file_type()?.is_file() {
+                        fs::remove_file(f.path())?;
+                    }
+                }
+                let _ = fs::remove_dir(p);
+            }
+        }
+    }
+    Ok(())
+}
+pub fn release_version(url: &str) -> Option<[u32; 3]> {
+    let tag = url
+        .strip_prefix("https://github.com")
+        .unwrap_or(url)
+        .strip_prefix("/woncc/ALMRun-rs/releases/tag/v")?;
+    if !tag.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    tag.split('.')
+        .map(str::parse)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?
+        .try_into()
+        .ok()
 }
