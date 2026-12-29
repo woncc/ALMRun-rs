@@ -555,15 +555,21 @@ impl App {
                 .cloned()
         })
     }
+    unsafe fn set_param_text(&self, name: &str, args: &str) {
+        let edit = self.ctrl(10);
+        set(edit, &format!("{name}>>{args}"));
+        SetFocus(edit);
+        // EM_SETSEL(-1, -1) deselects but leaves the caret at the start after WM_SETTEXT.
+        let end = GetWindowTextLengthW(edit);
+        SendMessageW(edit, 0xb1, end as usize, end as isize);
+    }
     unsafe fn param(&mut self, a: Item) {
         self.lock = Some(a.clone());
         self.hits = vec![a.clone()];
         self.render();
         self.history = 0;
-        set(self.ctrl(10), &format!("{}>>", a.name));
-        SendMessageW(self.ctrl(10), 0xb1, usize::MAX, -1);
+        self.set_param_text(&a.name, "");
         set(self.ctrl(12), &format!("{}  >>  参数   ↑ ↓ 历史", a.name));
-        SetFocus(self.ctrl(10));
     }
     unsafe fn run(&mut self, a: Item, admin: bool) -> Result<()> {
         let locked_input = self.lock.as_ref().map(|_| title(self.ctrl(10)));

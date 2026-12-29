@@ -976,7 +976,7 @@ impl App {
                         )
                         .unwrap_or_default()
                     };
-                    set(self.ctrl(10), &format!("{}>>{s}", locked.name))
+                    self.set_param_text(&locked.name, &s)
                 } else if !self.hits.is_empty() {
                     let h = self.ctrl(11);
                     let i = SendMessageW(h, LB_GETCURSEL, 0, 0);
