@@ -18,7 +18,8 @@ files = {
     "ALMRun.exe": src / "ALMRun.exe",
     "LuaEx/ALMRun.lua": Path("src/win/ALMRun.lua"),
     "README.md": Path("README.md"),
-    "surface-jsb-14b28eba.png": Path("surface-jsb-14b28eba.png"),
+    **{f"screenshots/{name}.png": Path("screenshots") / f"{name}.png"
+       for name in ("search", "settings", "plugins")},
     "NOTICE.md": Path("NOTICE.md"),
 }
 for plugin in ("cmdsample", "gesture"):

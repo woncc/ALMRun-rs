@@ -2,15 +2,34 @@
 
 **非官方 Rust 复刻版 · Windows x64 · v0.1.0 试用版**
 
-按下 **Alt + R**，输入 `jsb`，选中记事本并回车。ALMRun-rs 用一个常驻托盘的小窗口搜索和启动程序，也可以打开文件、目录或运行自定义命令。
+按下 **Alt + R**，在英文输入模式下键入 `jsb`，选中记事本并回车。ALMRun-rs 用一个常驻托盘的小窗口搜索和启动程序，也可以打开文件、目录或运行自定义命令。
 
 行为参考 [chenall/ALMRun](https://github.com/chenall/ALMRun) 的 [V2.0 · 563ee01ef3ba](https://github.com/chenall/ALMRun/tree/563ee01ef3ba3485227615078be741270da445e9)。迁移过程中使用了 [rust-anything](https://github.com/erkamyaman/rust-anything) 对照原版行为。本项目独立维护，未经原项目官方背书。
 
-![Surface Pro 3 试用版实机图，输入 jsb 找到记事本](surface-jsb-14b28eba.png)
+![在 Surface Pro 3 上输入 jsb，ALMRun-rs 找到 Windows 记事本](screenshots/search.png)
 
-*Surface Pro 3 原生 Windows 试用版实机图。已去除两处旧图标。公开构建使用独立图标和系统字体，示例命令文案也有调整。*
+*Windows 10 企业版 LTSC · Surface Pro 3 实机截图，使用 v0.1.0 的 Windows x64 发布包。*
+
+<details>
+<summary>查看参数配置和插件管理截图</summary>
+
+### 参数配置
+
+按 **Alt + C** 修改热键、窗口行为和匹配方式。若只想匹配开头，可将「匹配方式」改为 1。
+
+![参数配置窗口，显示默认热键与搜索选项](screenshots/settings.png)
+
+### 插件管理
+
+点击主窗口的「插件」→「启用 / 禁用插件」，查看或切换随包提供的命令示例和鼠标手势插件。
+
+![插件管理窗口，cmdsample 和 gesture 均已启用](screenshots/plugins.png)
+
+</details>
 
 ## 下载与首次运行
+
+如果输入 `jsb` 时出现中文候选词，先按 Esc 取消组词，再切到英文输入并重新键入。Surface 实测使用中文输入法时，轻按一次 Shift 即可切换。
 
 [最新 Release](https://github.com/woncc/ALMRun-rs/releases/latest) · [Windows x64 ZIP](https://github.com/woncc/ALMRun-rs/releases/latest/download/ALMRun-rs-windows-x64.zip) · [SHA-256](https://github.com/woncc/ALMRun-rs/releases/latest/download/ALMRun-rs-windows-x64.zip.sha256)
 
@@ -43,7 +62,17 @@ Get-Content .\ALMRun-rs-windows-x64.zip.sha256
 
 ## 验证范围
 
-本地 macOS 和 Wine 下的 Windows x64 测试程序均通过 12 项核心测试，覆盖首字母与多音字、匹配模式、目录过滤、旧格式导入、参数处理、SQLite 事务回滚、FTS 检索及排序。本机还用 Wine 验证了 Windows GNU x64 包启动、输入 `jsb` 匹配记事本、正常退出和数据库完整性。GitHub Actions 使用 MSVC 构建。上方实机图来自较早的试用构建。尚未在原生 Windows 上完整回归当前发行包、多屏高 DPI、第三方扩展与长期运行。
+在 Surface Pro 3（Windows 10 企业版 LTSC，内部版本 19044）上实测了 GitHub Release 的 **v0.1.0 Windows x64** 压缩包。以下项目均通过。
+
+| 场景 | 实机结果 |
+| --- | --- |
+| 启动与退出 | 从开始菜单启动后默认隐藏，再次启动唤出同一实例。Alt + R 显示与隐藏，Alt + X 退出。 |
+| 查询与运行 | 英文模式输入 `jsb` 或搜索 `notepad` 找到记事本。回车启动，Alt + L 再次运行。无匹配时显示 0 项。 |
+| 命令与目录 | Alt + S 打开管理器。新增、修改、重启后查询和删除命令均生效。测试目录中的命令文件可被索引。 |
+| 配置与数据 | Alt + C 打开配置。「仅显示前十项」保存后重启仍生效。SQLite 完整性检查返回 `ok`。 |
+| 扩展 | 正常模式加载 cmdsample 和 gesture，安全模式跳过两者。Lua 编辑器执行断言成功。 |
+
+Windows CI 通过 12 项自动化测试。实机测试未覆盖 Everything 联动、跨应用鼠标手势、第三方插件兼容性、多屏高 DPI 和长时间运行。
 
 ## 编译与发布
 
