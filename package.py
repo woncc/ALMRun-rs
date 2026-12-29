@@ -1,0 +1,74 @@
+"""Build the portable archive from an explicit list of release files."""
+import hashlib
+import json
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import zipfile
+
+target = sys.argv[1] if len(sys.argv) > 1 else "x86_64-pc-windows-msvc"
+if target not in ("x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu"):
+    raise SystemExit("Expected Windows x64")
+meta = json.loads(subprocess.check_output([
+    "cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", target
+]))
+src = Path(meta["target_directory"]) / target / "release"
+files = {
+    "ALMRun.exe": src / "ALMRun.exe",
+    "LuaEx/ALMRun.lua": Path("src/win/ALMRun.lua"),
+    "README.md": Path("README.md"),
+    "surface-jsb-14b28eba.png": Path("surface-jsb-14b28eba.png"),
+    "NOTICE.md": Path("NOTICE.md"),
+}
+for plugin in ("cmdsample", "gesture"):
+    files[f"plugins/{plugin}/{plugin}.dll"] = src / f"{plugin}.dll"
+
+def check_pe(data, dll):
+    offset = struct.unpack_from("<I", data, 60)[0]
+    if data[:2] != b"MZ" or data[offset:offset+6] != b"PE\0\0\x64\x86":
+        raise ValueError("Expected AMD64 image")
+    flags, magic = struct.unpack_from("<HH", data, offset+22)
+    if magic != 0x20b or bool(flags & 0x2000) != dll or not flags & 2:
+        raise ValueError("Wrong PE type")
+    for marker in ["/Users/", "\\Users\\", "/home/", "/workspace/", "\\workspace\\"]:
+        if any(marker.encode(enc) in data for enc in ("ascii", "utf-16le")):
+            raise ValueError("Personal build path in release binary")
+
+index = []
+for p in meta["packages"]:
+    if not p["source"]:
+        continue
+    name = p["name"]
+    root = Path(p["manifest_path"]).parent
+    key = name + "-" + p["version"]
+    index.append(f"{key}  {p['license']}  https://crates.io/crates/{name}/{p['version']}")
+    notices = [f for f in root.iterdir() if f.is_file() and
+               f.name.upper().startswith(("LICENSE", "COPYING", "NOTICE", "COPYRIGHT"))]
+    if not notices and name != "mlua-sys":
+        raise ValueError("Review notices for " + key)
+    for f in notices:
+        files[f"licenses/{key}/{f.name}"] = f
+    if name == "luajit-src":
+        files["licenses/LuaJIT.txt"] = root / "luajit2/COPYRIGHT"
+    if name == "mlua":
+        files["licenses/mlua-sys.txt"] = root / "LICENSE"
+    if name == "pinyin":
+        files["licenses/pinyin-data.txt"] = root / "LICENSE"
+
+out = Path("dist/ALMRun-rs-windows-x64.zip")
+out.parent.mkdir(exist_ok=True)
+with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+    for name, path in sorted(files.items()):
+        data = path.read_bytes()
+        if name.endswith((".exe", ".dll")):
+            check_pe(data, name.endswith(".dll"))
+        z.writestr("ALMRun/" + name, data)
+    z.writestr("ALMRun/licenses/dependencies.txt", "\n".join(sorted(index)) + "\n")
+    z.writestr("ALMRun/LuaEx/sample/", b"")
+with zipfile.ZipFile(out) as z:
+    if z.testzip() is not None:
+        raise ValueError("Failed archive integrity check")
+digest = hashlib.sha256(out.read_bytes()).hexdigest()
+out.with_suffix(".zip.sha256").write_bytes(f"{digest}  {out.name}\n".encode())
+print(digest, out)
