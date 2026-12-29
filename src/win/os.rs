@@ -257,6 +257,7 @@ pub fn results(d: &[u8]) -> Option<Vec<Item>> {
         let file = string(n)?;
         let dir = string(n + 4)?;
         let mut a = Item::file(&Path::new(&dir).join(&file).to_string_lossy());
+        a.from_everything = true;
         a.name = format!("[E] {file}");
         out.push(a)
     }

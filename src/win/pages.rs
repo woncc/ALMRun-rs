@@ -867,8 +867,12 @@ impl App {
             52 => {
                 MessageBoxW(
                     self.h,
-                    w("ALMRun-rs 0.1.0 · 非官方复刻\nchenall / 563ee01ef3ba\nLuaJIT · SQLite FTS5")
-                        .as_ptr(),
+                    w(concat!(
+                        "ALMRun-rs ",
+                        env!("CARGO_PKG_VERSION"),
+                        " · 非官方复刻\nchenall / 563ee01ef3ba\nLuaJIT · SQLite FTS5"
+                    ))
+                    .as_ptr(),
                     w("关于 ALMRun").as_ptr(),
                     0,
                 );

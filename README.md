@@ -1,14 +1,12 @@
 # ALMRun-rs
 
-**非官方 Rust 复刻版 · Windows x64 · v0.1.0 试用版**
+**非官方 Rust 复刻版 · Windows x64 · v0.1.1 试用版**
 
 按下 **Alt + R**，在英文输入模式下键入 `jsb`，选中记事本并回车。ALMRun-rs 用一个常驻托盘的小窗口搜索和启动程序，也可以打开文件、目录或运行自定义命令。
 
 行为参考 [chenall/ALMRun](https://github.com/chenall/ALMRun) 的 [V2.0 · 563ee01ef3ba](https://github.com/chenall/ALMRun/tree/563ee01ef3ba3485227615078be741270da445e9)。迁移过程中使用了 [rust-anything](https://github.com/erkamyaman/rust-anything) 对照原版行为。本项目独立维护，未经原项目官方背书。
 
-![在 Surface Pro 3 上输入 jsb，ALMRun-rs 找到 Windows 记事本](screenshots/search.png)
-
-*Windows 10 企业版 LTSC · Surface Pro 3 实机截图，使用 v0.1.0 的 Windows x64 发布包。*
+![输入 jsb，ALMRun-rs 找到 Windows 记事本](screenshots/search.png)
 
 <details>
 <summary>查看参数配置和插件管理截图</summary>
@@ -29,7 +27,7 @@
 
 ## 下载与首次运行
 
-如果输入 `jsb` 时出现中文候选词，先按 Esc 取消组词，再切到英文输入并重新键入。Surface 实测使用中文输入法时，轻按一次 Shift 即可切换。
+如果输入 `jsb` 时出现中文候选词，先按 Esc 取消组词，再切到英文输入并重新键入。使用微软拼音时，可尝试按一次 Shift 切换。
 
 [最新 Release](https://github.com/woncc/ALMRun-rs/releases/latest) · [Windows x64 ZIP](https://github.com/woncc/ALMRun-rs/releases/latest/download/ALMRun-rs-windows-x64.zip) · [SHA-256](https://github.com/woncc/ALMRun-rs/releases/latest/download/ALMRun-rs-windows-x64.zip.sha256)
 
@@ -54,6 +52,14 @@ Get-Content .\ALMRun-rs-windows-x64.zip.sha256
 
 配置和使用记录保存在程序旁的 `config/` 中，包括 `ALMRun.ini` 和 `almrun.db`。升级前请退出并备份整个目录。首次试用请用独立目录，避免直接覆盖原版数据。脚本和 DLL 以当前用户权限运行，只加载可信扩展。
 
+## 使用 Everything 查找本机文件
+
+1. 安装 [Everything](https://www.voidtools.com/downloads/) 标准版，启用 Everything 服务并启动桌面客户端。首次使用先等索引建立。Lite 版不支持这里用到的 IPC 接口。
+2. 按 **Alt + C**，确认勾选「Everything 搜索」。按 **Alt + R** 唤出后，以英文半角 `e:` 开头输入文件名，例如 `e:会议记录.txt`。带 `[E]` 的结果来自 Everything。
+3. 不加前缀时，默认输入至少 4 个字符且本地匹配不足 4 项才补充搜索，范围是 EXE、LNK、BAT 和 CMD。停止输入约半秒后开始查询。
+
+v0.1.1 修复了文件名包含空格时，搜索词被当成启动参数的问题。若要传递参数，选中结果后按 Tab，在 `>>` 后输入参数并回车。
+
 ## 与原版的差异
 
 - Rust 实现 Win32 窗口、命令管理和检索，SQLite FTS5 建索引。使用 rust-pinyin 生成首字母和多音字组合，读音覆盖、候选排序可能与原版不同。
@@ -62,7 +68,7 @@ Get-Content .\ALMRun-rs-windows-x64.zip.sha256
 
 ## 验证范围
 
-在 Surface Pro 3（Windows 10 企业版 LTSC，内部版本 19044）上实测了 GitHub Release 的 **v0.1.0 Windows x64** 压缩包。以下项目均通过。
+以下结果来自 Windows 10 x64 单屏实测，系统缩放 150%。
 
 | 场景 | 实机结果 |
 | --- | --- |
@@ -71,8 +77,12 @@ Get-Content .\ALMRun-rs-windows-x64.zip.sha256
 | 命令与目录 | Alt + S 打开管理器。新增、修改、重启后查询和删除命令均生效。测试目录中的命令文件可被索引。 |
 | 配置与数据 | Alt + C 打开配置。「仅显示前十项」保存后重启仍生效。SQLite 完整性检查返回 `ok`。 |
 | 扩展 | 正常模式加载 cmdsample 和 gesture，安全模式跳过两者。Lua 编辑器执行断言成功。 |
+| Everything | 使用 1.4.1.1032 x64，验证前缀查询、自动补充、中文及含空格的文件名，并实际执行搜索到的测试命令。 |
+| 托盘与系统集成 | 展开托盘并点击图标可唤出主窗口。「发送到」能打开命令属性页。启动项可注册、按登记命令隐藏启动并取消。 |
+| 手势与扩展 | 在记事本内按住右键向右拖动，成功触发已绑定的测试命令。另用原版 v2.2609.1409 的 cmdsample 和 gesture DLL 验证加载，示例插件能返回记事本命令。 |
+| 权限 | 普通运行与「以管理员身份运行」分别得到标准和高完整性级别。 |
 
-Windows CI 通过 12 项自动化测试。实机测试未覆盖 Everything 联动、跨应用鼠标手势、第三方插件兼容性、多屏高 DPI 和长时间运行。
+测试机未连接第二台显示器。多屏切换、实际重启登录、交互式 UAC 确认、其他第三方扩展和长期稳定性仍待验证。
 
 ## 编译与发布
 

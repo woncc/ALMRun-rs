@@ -566,17 +566,8 @@ impl App {
         SetFocus(self.ctrl(10));
     }
     unsafe fn run(&mut self, a: Item, admin: bool) -> Result<()> {
-        let param = if self.lock.is_some() {
-            title(self.ctrl(10))
-                .split_once(">>")
-                .map(|(_, p)| p.trim().to_string())
-                .unwrap_or_default()
-        } else {
-            self.query
-                .split_once(' ')
-                .map(|(_, s)| s.trim().to_string())
-                .unwrap_or_default()
-        };
+        let locked_input = self.lock.as_ref().map(|_| title(self.ctrl(10)));
+        let param = a.launch_args(&self.query, locked_input.as_deref());
         let param = if a.required() && param.is_empty() {
             let Some(value) = script::input(self.h, &a.name, "输入参数", "") else {
                 return Ok(());

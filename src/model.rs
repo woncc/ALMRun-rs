@@ -150,6 +150,7 @@ pub struct Item {
     pub plugin: String,
     pub callback: String,
     pub count: i64,
+    pub from_everything: bool,
 }
 impl Item {
     pub fn file(p: &str) -> Self {
@@ -158,6 +159,17 @@ impl Item {
             name: p.rsplit(['/', '\\']).next().unwrap_or(p).into(),
             ..Self::default()
         }
+    }
+    pub fn launch_args(&self, query: &str, locked_input: Option<&str>) -> String {
+        let param = match locked_input {
+            Some(input) => input.split_once(">>"),
+            // Spaces in an Everything query separate search terms, not program arguments.
+            None if self.from_everything => None,
+            None => query.split_once(' '),
+        };
+        param
+            .map(|(_, value)| value.trim().to_owned())
+            .unwrap_or_default()
     }
     pub fn stat(&self) -> String {
         if self.id > 0 {
@@ -690,6 +702,20 @@ mod tests {
             )
             .unwrap(),
             1
+        );
+    }
+    #[test]
+    fn everything_search_terms_are_not_launch_arguments() {
+        let mut item = Item::file("ALM Space3617.cmd");
+        assert_eq!(item.launch_args("cmd one two", None), "one two");
+        item.from_everything = true;
+        for query in ["e:ALM Space3617.cmd", "ALM Space3617"] {
+            let args = item.launch_args(query, None);
+            assert_eq!(item.prepare(&args, "", "", 0).1, "");
+        }
+        assert_eq!(
+            item.launch_args("", Some("ALM Space3617.cmd>> one two")),
+            "one two"
         );
     }
     #[test]
